@@ -13,11 +13,21 @@ table as IQ4_NL (27 GB). This method keeps the raw GGUF rows in the pinned table
 * the table is filled straight from the GGUF file (chunked memmap copy) in
   ``process_weights_after_loading``; it never goes through the weight iterator,
   which would hold a second full copy in RAM.
+
+``VLLM_GGUF_PLE_STORAGE=file`` keeps the table in the GGUF file instead (NVMe): the
+table is a read-only memory map of the tensor's bytes, nothing is pinned or copied
+at load, and each lookup gathers its (deduplicated) rows on the CPU from the mapping
+and uploads them on vLLM's PLE prefetch stream. Hot rows stay in the page cache,
+which the kernel can reclaim for other uses; cold rows cost NVMe reads. The default
+(``pinned``) is vLLM's pinned host table with UVA lookups.
 """
 
 from __future__ import annotations
 
+import mmap
 import os
+import threading
+import warnings
 from dataclasses import dataclass
 
 import gguf
@@ -32,6 +42,13 @@ from ..gguf_reader import get_gguf_reader
 logger = init_logger("vllm.gguf_plugin.qwen4exp_ple")
 
 _CHUNK_BYTES = 1 << 30
+
+
+def _file_backed() -> bool:
+    storage = os.environ.get("VLLM_GGUF_PLE_STORAGE", "pinned").lower()
+    if storage not in ("pinned", "file"):
+        raise ValueError(f"VLLM_GGUF_PLE_STORAGE must be pinned or file, not {storage}")
+    return storage == "file"
 
 
 @dataclass(frozen=True)
@@ -77,9 +94,107 @@ def register_gguf_table(gguf_files, tensor_name: str) -> None:
     raise ValueError(f"{tensor_name} not found in {list(gguf_files)}")
 
 
+class _FileTable:
+    """The PLE table as a read-only map of its GGUF bytes, gathered on the CPU."""
+
+    def __init__(self, src: _GGUFTable):
+        self.src = src
+        page = mmap.ALLOCATIONGRANULARITY
+        start = src.offset // page * page
+        self._skip = src.offset - start
+        nbytes = src.rows * src.row_bytes
+        with open(src.path, "rb") as f:
+            self._map = mmap.mmap(
+                f.fileno(), self._skip + nbytes, access=mmap.ACCESS_READ, offset=start
+            )
+        # rows are tiny and scattered: readahead would read pages nobody uses
+        self._map.madvise(mmap.MADV_RANDOM)
+        self.rows = np.frombuffer(
+            self._map, dtype=np.uint8, count=nbytes, offset=self._skip
+        ).reshape(src.rows, src.row_bytes)
+        self._staging: torch.Tensor | None = None
+        self._done: torch.cuda.Event | None = None
+        self._lock = threading.Lock()
+
+    def tensor(self) -> torch.Tensor:
+        with warnings.catch_warnings():
+            # torch warns on read-only arrays; the table is never written
+            warnings.simplefilter("ignore", UserWarning)
+            return torch.from_numpy(self.rows)
+
+    def lookup(self, ids: torch.Tensor, output: torch.Tensor) -> None:
+        """Fill output [*ids.shape, row_bytes] on the current stream."""
+        if torch.cuda.is_current_stream_capturing():
+            # vLLM runs the PLE prefetch as an eager break of piecewise CUDA graphs,
+            # but inside FULL graphs, which cannot replay CPU work
+            raise RuntimeError(
+                "VLLM_GGUF_PLE_STORAGE=file needs --compilation-config "
+                "'{\"cudagraph_mode\": \"PIECEWISE\"}'"
+            )
+        flat = ids.reshape(-1).to("cpu", torch.int64).numpy()  # waits for the ids
+        n = flat.shape[0]
+        if n == 0:
+            return
+        with self._lock:
+            if self._done is not None:
+                self._done.synchronize()  # the previous upload may still read staging
+            if self._staging is None or self._staging.shape[0] < n:
+                self._staging = torch.empty(
+                    (max(n, 4096), self.src.row_bytes), dtype=torch.uint8, pin_memory=True
+                )
+                self._done = torch.cuda.Event()
+            staging = self._staging[:n].numpy()
+            valid = (flat >= 0) & (flat < self.src.rows)
+            unique, inverse = np.unique(np.where(valid, flat, 0), return_inverse=True)
+            np.take(self.rows[unique], inverse, axis=0, out=staging)
+            staging[~valid] = 0
+            output.view(n, -1).copy_(self._staging[:n], non_blocking=True)
+            self._done.record()
+
+
+_FILE_TABLE: _FileTable | None = None
+
+
+def _patch_file_backed_lookup(ne) -> None:
+    """Route vLLM's pinned-host PLE class to the file table when it holds one."""
+    cls = ne.Qwen4ExpPLEPinnedHostEmbedding
+    if getattr(cls, "_gguf_file_patched", False):
+        return
+    accelerator_view = ne.get_accelerator_view_from_cpu_tensor
+
+    def get_accelerator_view_from_cpu_tensor(tensor):
+        if getattr(tensor, "_gguf_file_backed", False):
+            # not pinned, so no UVA view; _lookup gathers on the CPU instead. The
+            # prefetch path only reads the view's device.
+            return torch.empty(0, dtype=torch.uint8, device=torch.cuda.current_device())
+        return accelerator_view(tensor)
+
+    ne.get_accelerator_view_from_cpu_tensor = get_accelerator_view_from_cpu_tensor
+    original_lookup = cls._lookup
+
+    def _lookup(self, input_ids, output=None):
+        if getattr(self.weight, "_gguf_file_backed", False):
+            if self.tp_size != 1:
+                raise NotImplementedError("file-backed GGUF PLE table needs TP 1")
+            if output is None:
+                output = torch.empty(
+                    (*input_ids.shape, self.weight.shape[1]),
+                    dtype=self.weight.dtype,
+                    device=input_ids.device,
+                )
+            _FILE_TABLE.lookup(input_ids, output)
+            return output
+        return original_lookup(self, input_ids, output)
+
+    cls._lookup = _lookup
+    cls._gguf_file_patched = True
+
+
 def _patch_method_selection() -> None:
     from vllm.models.qwen4_exp.common import ngram_embedding as ne
 
+    if _file_backed():
+        _patch_file_backed_lookup(ne)
     cls = ne.Qwen4ExpPLEEmbeddingMethod
     if getattr(cls, "_gguf_patched", False):
         return
@@ -124,10 +239,18 @@ def _make_method(ne):
             rows = sum(output_partition_sizes)
             if rows < src.rows:
                 raise ValueError(f"PLE table has {rows} rows, GGUF {src.rows}")
-            weight = nn.Parameter(
-                layer.allocate_embedding_weight(rows, src.row_bytes, torch.uint8),
-                requires_grad=False,
-            )
+            if _file_backed():
+                global _FILE_TABLE
+                if _FILE_TABLE is None or _FILE_TABLE.src != src:
+                    _FILE_TABLE = _FileTable(src)
+                # only the GGUF's rows: the padding rows are never looked up
+                weight = nn.Parameter(_FILE_TABLE.tensor(), requires_grad=False)
+                weight._gguf_file_backed = True
+            else:
+                weight = nn.Parameter(
+                    layer.allocate_embedding_weight(rows, src.row_bytes, torch.uint8),
+                    requires_grad=False,
+                )
             layer.register_parameter("weight", weight)
             # vLLM's pinned lookup copies embedding_dim * element_size bytes per row
             layer.embedding_dim = src.row_bytes
@@ -155,6 +278,13 @@ def _make_method(ne):
 
         def process_weights_after_loading(self, layer: nn.Module) -> None:
             src = _SOURCE
+            if getattr(layer.weight, "_gguf_file_backed", False):
+                logger.info(
+                    "Qwen4Exp PLE table stays in %s (%.1f GiB, file-backed lookups)",
+                    os.path.basename(src.path),
+                    src.rows * src.row_bytes / 2**30,
+                )
+                return
             dst = layer.weight.data.view(-1)
             total = src.rows * src.row_bytes
             data = np.memmap(

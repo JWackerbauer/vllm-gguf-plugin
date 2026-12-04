@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4Exp (Qwen3.8-Flash-Next) GGUF adapter.
+"""Qwen4Exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B) GGUF adapter.
+
+Qwen4's ``qwen4_moe`` is the same architecture; its GGUFs (llama.cpp ``qwen4exp``) are
+served through vLLM's Qwen4Exp with a ``qwen4_exp_text`` HF config. They come from a
+newer converter that fuses some projections (QWEN4EXP_FUSED_SUBSTR) and keep the MTP
+head as an extra block in the same file.
 
 vLLM implements Qwen4Exp natively (vllm/models/qwen4_exp); this adapter maps a
 llama.cpp ``qwen4exp`` GGUF onto it. The architecture is Qwen3.5's gated delta net
@@ -33,7 +38,12 @@ from ..gguf_utils import maybe_patch_hf_config_from_gguf
 from ..quantization import qwen4exp_ple
 from ..weight_utils import get_gguf_tensor_names
 from .base import GGUFWeight
-from .qwen3_5 import Qwen35GGUFAdapter, _map_tensor_name, qwen35_layer_substr
+from .qwen3_5 import (
+    Qwen35GGUFAdapter,
+    _find_nextn_block_index_from_names,
+    _map_tensor_name,
+    qwen35_layer_substr,
+)
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -50,6 +60,24 @@ GGUF_ARCH = "qwen4exp"
 PLE_TABLE = "per_layer_token_embd.weight"
 # the indexer's q and k projections are one tensor in HF; k is staged under this name
 _INDEXER_K_STAGE = "self_attn.indexer.index_k_part."
+# staging names for tensors newer converters store fused (Qwen4-35B-A3B GGUFs); split
+# in _split_fused. No "weight" in them: the GGUF iterator names a tensor's type entry
+# name.replace("weight", "weight_type").
+_QKVZ_STAGE = "linear_attn.in_proj_qkvz_fused."
+_BA_STAGE = "linear_attn.in_proj_ba_fused."
+_DOWN_INJECT_STAGE = "hyper_connection.down_inject."
+
+# Fused layouts, checked row by row against Qwen/Qwen4-35B-A3B
+# (tools/qwen4_fused_verify.py, 2026-12-04): attn_qkv_gate = [attn_qkv; attn_gate],
+# ssm_beta_alpha = [ssm_beta; ssm_alpha] (each part in the separate tensors' GGUF row
+# order, so the Qwen3.5 GDN rules apply after the split), hc_*_down_inject =
+# [down (hc_lowrank rows); inject (hc_count rows)].
+QWEN4EXP_FUSED_SUBSTR: dict[str, str] = {
+    "attn_qkv_gate.": _QKVZ_STAGE,
+    "ssm_beta_alpha.": _BA_STAGE,
+    "hc_attn_down_inject.": "attn_" + _DOWN_INJECT_STAGE,
+    "hc_ffn_down_inject.": "mlp_" + _DOWN_INJECT_STAGE,
+}
 
 # Applied before the Qwen3.5 rules (a WeightsMapper applies each matching substring
 # once, in order): "hc_attn_norm." would otherwise hit Qwen3.5's "attn_norm.".
@@ -87,8 +115,73 @@ def build_qwen4exp_mapper(is_multimodal: bool) -> WeightsMapper:
             "blk.": backbone + "layers.",
             "output.": "lm_head.",
         },
-        orig_to_new_substr=QWEN4EXP_SUBSTR | qwen35_layer_substr(is_moe=True),
+        orig_to_new_substr=QWEN4EXP_FUSED_SUBSTR
+        | QWEN4EXP_SUBSTR
+        | qwen35_layer_substr(is_moe=True),
     )
+
+
+def _split_fused(
+    weights: Iterable[GGUFWeight], text_config: PretrainedConfig
+) -> Iterable[GGUFWeight]:
+    """Split the fused GGUF tensors (QWEN4EXP_FUSED_SUBSTR) into their HF tensors.
+
+    Rows split along dim 0, which also works on packed quantized rows; each part gets
+    the fused tensor's type entry. vLLM builds the hyper-connection linears
+    unquantized, so quantized HC weights are dequantized to BF16 here.
+    """
+    qkv_rows = (
+        2 * text_config.linear_num_key_heads * text_config.linear_key_head_dim
+        + text_config.linear_num_value_heads * text_config.linear_value_head_dim
+    )
+    num_value_heads = text_config.linear_num_value_heads
+    lowrank = int(text_config.hc_lowrank)
+    splits = {
+        _QKVZ_STAGE: (
+            qkv_rows,
+            "linear_attn.in_proj_qkv.",
+            "linear_attn.in_proj_z.",
+        ),
+        _BA_STAGE: (num_value_heads, "linear_attn.in_proj_b.", "linear_attn.in_proj_a."),
+        _DOWN_INJECT_STAGE: (
+            lowrank,
+            "hyper_connection.input_mix_weight_down.",
+            "hyper_connection.block_inject_weight.",
+        ),
+    }
+
+    def held(base: str) -> bool:
+        return any(stage in base for stage in splits) or base.endswith(_HC_BF16_PARAMS)
+
+    types: dict[str, int] = {}
+    for name, weight in weights:
+        if name.endswith(".weight_type"):
+            # reversing the iterator's replace also restores input_mix_weight_* names
+            base = name.replace("weight_type", "weight")
+            if held(base):
+                types[base] = int(weight)  # re-emitted with the data below
+                continue
+            yield name, weight
+            continue
+        qtype = types.pop(name, None)
+        if qtype is not None and (
+            name.endswith(_HC_BF16_PARAMS) or _DOWN_INJECT_STAGE in name
+        ):
+            weight, qtype = _dequantize_rows(weight, qtype), None
+        stage = next((s for s in splits if s in name), None)
+        if stage is None:
+            if qtype is not None:
+                yield name.replace("weight", "weight_type"), torch.tensor(qtype)
+            yield name, weight
+            continue
+        rows, first, second = splits[stage]
+        if weight.shape[0] <= rows:
+            raise ValueError(f"{name}: {weight.shape[0]} rows, cannot split at {rows}")
+        for part, chunk in ((first, weight[:rows]), (second, weight[rows:])):
+            part_name = name.replace(stage, part)
+            if qtype is not None:
+                yield part_name.replace("weight", "weight_type"), torch.tensor(qtype)
+            yield part_name, chunk.contiguous()
 
 
 def _unfuse_qsa_indexer() -> None:
@@ -166,6 +259,9 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
         reader = get_gguf_reader(files.primary_backbone)
         text_config = patched.get_text_config()
         n_layer = _gguf_field(reader, f"{GGUF_ARCH}.block_count")
+        # a GGUF with a built-in MTP head counts its nextn block(s) as extra blocks
+        if n_layer is not None:
+            n_layer -= int(_gguf_field(reader, f"{GGUF_ARCH}.nextn_predict_layers") or 0)
         if n_layer is not None and n_layer != text_config.num_hidden_layers:
             raise ValueError(
                 f"GGUF has {n_layer} blocks, HF config {text_config.num_hidden_layers}"
@@ -192,9 +288,16 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
         mapper = build_qwen4exp_mapper(is_multimodal=False)
         name_map: dict[str, str] = {}
         unmapped: list[str] = []
-        for name in sorted(get_gguf_tensor_names(files.all_files)):
+        tensor_names = sorted(get_gguf_tensor_names(files.all_files))
+        # a built-in MTP head is a whole extra block (blk.<n>.*, not only its nextn.*
+        # tensors); the drafter loads it, see Qwen4ExpMtpGGUFAdapter
+        mtp_block = _find_nextn_block_index_from_names(tensor_names)
+        mtp_prefix = f"blk.{mtp_block}." if mtp_block is not None else None
+        for name in tensor_names:
             if name == PLE_TABLE or ".nextn." in name:
-                # PLE table: filled directly (qwen4exp_ple); MTP: separate file
+                # PLE table: filled directly (qwen4exp_ple); MTP: the drafter's
+                continue
+            if mtp_prefix is not None and name.startswith(mtp_prefix):
                 continue
             mapped = _map_tensor_name(mapper, name)
             if mapped is None:
@@ -215,10 +318,12 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
         weights: Iterable[GGUFWeight],
         model_config: ModelConfig,
     ) -> Iterable[GGUFWeight]:
+        text_config = model_config.hf_config.get_text_config()
+
         def merged() -> Iterable[GGUFWeight]:
             staged_q: dict[str, torch.Tensor] = {}
             staged_k: dict[str, torch.Tensor] = {}
-            for name, weight in weights:
+            for name, weight in _split_fused(weights, text_config):
                 # the indexer's q and k projections (BF16) are one [q; k] tensor in HF
                 if ".self_attn.indexer.index_qk_proj.weight" in name:
                     staged_q[name] = weight
@@ -255,7 +360,6 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
 QWEN4EXP_MTP_MODEL_TYPES = ("qwen4_exp_mtp",)
 # staging names for tensors the GGUF stores fused; split in transform_weights
 _MTP_EH_STAGE = "mtp.fc_eh."
-_DOWN_INJECT_STAGE = "hyper_connection.down_inject."
 _MTP_MIXER = "mtp.hyper_connection_mixer."
 # vLLM builds the hyper-connection linears unquantized (BF16)
 _HC_BF16_PARAMS = (
@@ -349,12 +453,13 @@ def _keep_draft_gguf_quant_config() -> None:
 
 
 class Qwen4ExpMtpGGUFAdapter(Qwen4ExpGGUFAdapter):
-    """MTP draft for Qwen3.8-Flash-Next from a GGUF holding one nextn block.
+    """MTP draft for Qwen4Exp from a GGUF holding one nextn block.
 
     Made for the base model's MTP head exported on its own (llama.cpp ``qwen4exp``
     with ``nextn_predict_layers`` 1, e.g. Qwen3.8-Flash-Next-Q4_K_M.gguf: the block,
-    token_embd and output). With pipeline parallelism vLLM does not share the
-    target's embedding with a drafter on the last stage, so the head's own
+    token_embd and output); also reads the built-in head of a whole-model GGUF
+    (Qwen4-35B-A3B), ignoring the trunk blocks. With pipeline parallelism vLLM does
+    not share the target's embedding with a drafter on the last stage, so the head's own
     embedding and LM head are loaded. Verified against the HF checkpoint
     (tools/qwen4exp_mtp_verify.py): eh_proj = [fc_embedding | fc_hidden] along the
     input dim, hc_*_down_inject = [down (hc_lowrank rows); inject (hc_count rows)],
@@ -395,7 +500,12 @@ class Qwen4ExpMtpGGUFAdapter(Qwen4ExpGGUFAdapter):
             )
         mapper = build_qwen4exp_mtp_mapper(block_index)
         name_map, unmapped = {}, []
+        # the file may be the whole model with a built-in head (Qwen4-35B-A3B GGUFs):
+        # only the head's block, the embedding and the LM head belong to the drafter
+        draft_names = (f"blk.{block_index}.", "token_embd.", "output.")
         for name in sorted(get_gguf_tensor_names(files.all_files)):
+            if not name.startswith(draft_names):
+                continue
             mapped = _map_tensor_name(mapper, name)
             if mapped is None:
                 unmapped.append(name)
