@@ -1,0 +1,20 @@
+# vLLM 0.32 + this plugin branch, CUDA extension compiled for RTX 3090 (sm_86).
+# Stock vllm/vllm-openai:v0.32.0 already has Qwen4Exp; nothing else is patched.
+# The extension must be built against the torch inside the vLLM image, hence
+# --no-build-isolation here instead of a prebuilt wheel.
+#   docker build -f examples/qwen4-35b-a3b/Dockerfile.ampere \
+#     -t local/vllm-gguf:v0.32.0-qwen4-ampere examples/qwen4-35b-a3b
+ARG VLLM_BASE=vllm/vllm-openai:v0.32.0
+FROM ${VLLM_BASE}
+
+ARG GGUF_PLUGIN_REPO=https://github.com/JWackerbauer/vllm-gguf-plugin.git
+ARG GGUF_PLUGIN_REF=handover/qwen4-tp-ampere
+# 8.6 = RTX 3090 (add more, e.g. "8.6;8.9;12.0", to share the image)
+ARG TORCH_CUDA_ARCH_LIST="8.6"
+ARG MAX_JOBS=8
+
+ADD ${GGUF_PLUGIN_REPO}#${GGUF_PLUGIN_REF} /opt/vllm-gguf-plugin
+RUN cd /opt/vllm-gguf-plugin \
+ && TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" MAX_JOBS=${MAX_JOBS} \
+    uv pip install --system --no-build-isolation . \
+ && cd / && python3 -c "import vllm_gguf_plugin._C_gguf"

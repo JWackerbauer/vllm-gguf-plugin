@@ -1,0 +1,74 @@
+# Qwen4-35B-A3B (Unsloth UD-Q4_K_XL GGUF) on vLLM 0.32 + the patched GGUF plugin
+# (branch feat/qwen4-gguf, 6a86a7d). Production since 2026-12-04.
+# https://huggingface.co/Qwen/Qwen4-35B-A3B
+# https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+# - Same architecture as Qwen3.8-Flash-Next (llama.cpp "qwen4exp"): Gated DeltaNet + QSA
+#   sparse attention every 4th layer, hyper-connections, MoE (256 experts, 8 + 1 shared
+#   per token, ~3B active), an n-gram (PLE) embedding table on layer 1 and a 1-layer MTP
+#   head. vLLM `main` has no qwen4_moe yet, so it runs as Qwen4Exp with a qwen4_exp_text
+#   HF config (vllm/qwen4-35b-a3b-text, see its README).
+# - Unsloth's newer converter fuses attn_qkv_gate, ssm_beta_alpha and hc_*_down_inject
+#   and keeps the MTP head as block 40 of the model file: the plugin splits them
+#   (layouts checked against the BF16 checkpoint, tools/qwen4_fused_verify.py) and the
+#   drafter loads the head from the same file (gguf_draft_weights).
+# - 5090 only: the trunk shard is 24.7 GB (24.02 GiB loaded incl. the drafter's own
+#   embedding and LM head; 24.87 GiB with the vision tower); 0.96 GPU memory leaves a KV
+#   cache of 280,348 tokens (fp8; 0.95 left 3.36 GiB, short of the 3.44 that 262k needs).
+# - The n-gram table (shard 2, 10.7 GiB IQ4_NL) is in pinned host RAM, looked up from the
+#   GPU through UVA. The plugin can also keep it in the GGUF file on NVMe
+#   (VLLM_GGUF_PLE_STORAGE=file, needs --compilation-config '{"cudagraph_mode":
+#   "PIECEWISE"}'), but that cost more than half the decode speed (2026-12-04: decode
+#   100-115 vs 217-258 tok/s, cold prefill 3.4k vs 5.3k tok/s): the lookup then needs a
+#   GPU->CPU sync per step and decode loses its full CUDA graphs.
+# - MTP: 3 draft tokens (vLLM reference recipe) over the 64k-token draft vocabulary of
+#   the Qwen3.8 recipes; the tokenizer is identical (same 248,044 tokens and ids).
+# - Measured 2026-12-04 (1500-token answers, temperature 1.0): decode code 256,
+#   explanation 258, prose 217 tok/s (0.9-1.2 accepted draft tokens per step); prefill of
+#   109k tokens 5,300-5,500 tok/s.
+# - Vision: Unsloth's mmproj-F16 (Qwen3-VL tower, same tensors as Qwen3.8's) with the
+#   multimodal HF config in vllm/qwen4-35b-a3b-vl (images capped at 2048 tokens). Up to
+#   4 images and no video per request.
+# - Not yet: LMCache.
+# - Sampling defaults (--override-generation-config): Qwen4 model card, thinking mode.
+#   Thinking is controlled per request with reasoning_effort (xhigh, high = default,
+#   low, off/none) via chat_template_kwargs.
+# API model name: qwen4-35b-a3b (also qwen3.8-27b, so clients need no change).
+services:
+  inference:
+    image: local/vllm-gguf:v0.32.0-qwen4-6a86a7d  (vllm/vllm-openai:v0.32.0 + this plugin, sm_89/sm_120)
+    environment:
+      VLLM_GGUF_PLE_STORAGE: pinned  # see above; "file" keeps the table on NVMe
+      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "256"
+      VLLM_GGUF_MOE_DEQUANT_MIN_TOKENS: "256"
+      VLLM_GGUF_DRAFT_VOCAB: /draft_vocab_64k.ranked.json
+      # seeded 2026-12-04 with a copy of the Swift counts (same tokenizer)
+      VLLM_GGUF_TOKEN_STATS: /root/.cache/vllm/token_counts-qwen4.npy
+      # FlashInfer's workspaces default to 394 MiB each; 128 MiB as in the Swift recipe
+      VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: "134217728"
+    command: >
+      /models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+      --hf-config-path /hf-config
+      --tokenizer /hf-config
+      --served-model-name qwen4-35b-a3b qwen3.8-27b
+      --model-loader-extra-config '{"mm_proj": "/models/mmproj-F16.gguf"}'
+      --limit-mm-per-prompt '{"image": 4, "video": 0}'
+      --chat-template /hf-config/chat_template.jinja
+      --max-model-len 262144
+      --gpu-memory-utilization 0.96
+      --kv-cache-dtype fp8
+      --max-num-seqs 2
+      --max-num-batched-tokens 4096
+      --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true, "gguf_draft_weights": "/models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"}'
+      --enable-prefix-caching
+      --enable-prompt-tokens-details
+      --engram-config '{"cpu_offload": true, "dp_shared_memory": false}'
+      --enable-auto-tool-choice
+      --tool-call-parser qwen3_xml
+      --reasoning-parser qwen3
+      --override-generation-config '{"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}'
+      --host 0.0.0.0
+      --port 8000
+    volumes:
+      - $HOME/models/Qwen4-35B-A3B/gguf:/models:ro
+      - ./vllm/qwen4-35b-a3b-vl:/hf-config:ro
+      - $HOME/models/Qwen3.8/draft_vocab_64k.ranked.json:/draft_vocab_64k.ranked.json:ro
