@@ -42,6 +42,7 @@ from .qwen3_5 import (
     Qwen35GGUFAdapter,
     _find_nextn_block_index_from_names,
     _map_tensor_name,
+    build_qwen35_vision_mapper,
     qwen35_layer_substr,
 )
 
@@ -236,7 +237,12 @@ def _gguf_field(reader, key: str):
 
 
 class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
-    """Qwen3.8-Flash-Next (llama.cpp ``qwen4exp``) GGUF adapter, text only."""
+    """Qwen4Exp (llama.cpp ``qwen4exp``) GGUF adapter.
+
+    Text only with a ``qwen4_exp_text`` HF config; with a ``qwen4_exp`` config and an
+    mmproj, the Qwen3-VL vision tower loads from the mmproj (same tensors and names as
+    Qwen3.5's, so Qwen3.5's vision mapper applies).
+    """
 
     @classmethod
     def matches(cls, config) -> bool:
@@ -251,11 +257,16 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
         files: GGUFModelFiles,
         hf_config: PretrainedConfig,
     ) -> PretrainedConfig:
-        if files.mm_proj is not None:
-            raise NotImplementedError(
-                "Qwen4Exp GGUF vision (mmproj) is not supported yet"
+        has_vision = getattr(hf_config, "vision_config", None) is not None
+        if has_vision != (files.mm_proj is not None):
+            raise ValueError(
+                "Qwen4Exp GGUF: a multimodal HF config (qwen4_exp) needs an mmproj "
+                "(model_loader_extra_config={'mm_proj': ...}) and a text-only one "
+                "(qwen4_exp_text) none"
             )
-        patched = maybe_patch_hf_config_from_gguf(files.primary_backbone, hf_config)
+        patched = maybe_patch_hf_config_from_gguf(
+            files.primary_backbone, hf_config, mmproj_path=files.mm_proj
+        )
         reader = get_gguf_reader(files.primary_backbone)
         text_config = patched.get_text_config()
         n_layer = _gguf_field(reader, f"{GGUF_ARCH}.block_count")
@@ -285,7 +296,8 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
         files: GGUFModelFiles,
         model_config: ModelConfig,
     ) -> dict[str, str]:
-        mapper = build_qwen4exp_mapper(is_multimodal=False)
+        mapper = build_qwen4exp_mapper(is_multimodal=files.mm_proj is not None)
+        vision_mapper = build_qwen35_vision_mapper()
         name_map: dict[str, str] = {}
         unmapped: list[str] = []
         tensor_names = sorted(get_gguf_tensor_names(files.all_files))
@@ -299,7 +311,9 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
                 continue
             if mtp_prefix is not None and name.startswith(mtp_prefix):
                 continue
-            mapped = _map_tensor_name(mapper, name)
+            mapped = _map_tensor_name(
+                vision_mapper if name.startswith(("v.", "mm.")) else mapper, name
+            )
             if mapped is None:
                 unmapped.append(name)
             else:
