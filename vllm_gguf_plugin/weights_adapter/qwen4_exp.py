@@ -65,7 +65,7 @@ _INDEXER_K_STAGE = "self_attn.indexer.index_k_part."
 # in _split_fused. No "weight" in them: the GGUF iterator names a tensor's type entry
 # name.replace("weight", "weight_type").
 _QKVZ_STAGE = "linear_attn.in_proj_qkvz_fused."
-_BA_STAGE = "linear_attn.in_proj_ba_fused."
+_BETA_ALPHA_STAGE = "linear_attn.in_proj_beta_alpha_fused."
 _DOWN_INJECT_STAGE = "hyper_connection.down_inject."
 
 # Fused layouts, checked row by row against Qwen/Qwen4-35B-A3B
@@ -75,7 +75,7 @@ _DOWN_INJECT_STAGE = "hyper_connection.down_inject."
 # [down (hc_lowrank rows); inject (hc_count rows)].
 QWEN4EXP_FUSED_SUBSTR: dict[str, str] = {
     "attn_qkv_gate.": _QKVZ_STAGE,
-    "ssm_beta_alpha.": _BA_STAGE,
+    "ssm_beta_alpha.": _BETA_ALPHA_STAGE,
     "hc_attn_down_inject.": "attn_" + _DOWN_INJECT_STAGE,
     "hc_ffn_down_inject.": "mlp_" + _DOWN_INJECT_STAGE,
 }
@@ -143,7 +143,11 @@ def _split_fused(
             "linear_attn.in_proj_qkv.",
             "linear_attn.in_proj_z.",
         ),
-        _BA_STAGE: (num_value_heads, "linear_attn.in_proj_b.", "linear_attn.in_proj_a."),
+        _BETA_ALPHA_STAGE: (
+            num_value_heads,
+            "linear_attn.in_proj_b.",
+            "linear_attn.in_proj_a.",
+        ),
         _DOWN_INJECT_STAGE: (
             lowrank,
             "hyper_connection.input_mix_weight_down.",
@@ -272,7 +276,9 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
         n_layer = _gguf_field(reader, f"{GGUF_ARCH}.block_count")
         # a GGUF with a built-in MTP head counts its nextn block(s) as extra blocks
         if n_layer is not None:
-            n_layer -= int(_gguf_field(reader, f"{GGUF_ARCH}.nextn_predict_layers") or 0)
+            n_layer -= int(
+                _gguf_field(reader, f"{GGUF_ARCH}.nextn_predict_layers") or 0
+            )
         if n_layer is not None and n_layer != text_config.num_hidden_layers:
             raise ValueError(
                 f"GGUF has {n_layer} blocks, HF config {text_config.num_hidden_layers}"

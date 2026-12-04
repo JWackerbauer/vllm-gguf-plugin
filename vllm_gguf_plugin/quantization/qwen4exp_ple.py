@@ -129,7 +129,7 @@ class _FileTable:
             # but inside FULL graphs, which cannot replay CPU work
             raise RuntimeError(
                 "VLLM_GGUF_PLE_STORAGE=file needs --compilation-config "
-                "'{\"cudagraph_mode\": \"PIECEWISE\"}'"
+                '\'{"cudagraph_mode": "PIECEWISE"}\''
             )
         flat = ids.reshape(-1).to("cpu", torch.int64).numpy()  # waits for the ids
         n = flat.shape[0]
@@ -137,10 +137,13 @@ class _FileTable:
             return
         with self._lock:
             if self._done is not None:
-                self._done.synchronize()  # the previous upload may still read staging
+                # the previous upload may still read the staging buffer
+                self._done.synchronize()
             if self._staging is None or self._staging.shape[0] < n:
                 self._staging = torch.empty(
-                    (max(n, 4096), self.src.row_bytes), dtype=torch.uint8, pin_memory=True
+                    (max(n, 4096), self.src.row_bytes),
+                    dtype=torch.uint8,
+                    pin_memory=True,
                 )
                 self._done = torch.cuda.Event()
             staging = self._staging[:n].numpy()
